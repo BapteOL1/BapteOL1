@@ -111,8 +111,8 @@
       const r = f.row;
       if (f.group === 'floor') {
         if (formation === FACE) {
-          out[0] = f.x * 0.25 + Math.sin(TAU * (cyc * 2 + r * 0.25)) * 1.6;
-          out[1] = CAM.y + 1.4;
+          out[0] = f.x * 0.6 + Math.sin(TAU * (cyc * 2 + r * 0.25)) * 1.6;
+          out[1] = CAM.y + 3.2;
           out[2] = CAM.z;
         } else {
           out[0] = f.x * (0.5 + 0.7 * Math.sin(TAU * (cyc + r * 0.125)));
@@ -138,8 +138,9 @@
           out[2] = f.z + 6 + 2 * Math.sin(TAU * (cyc * 0.5 + r * 0.13));
           break;
         case FACE:
-          out[0] = CAM.x + s * (0.5 + 2.2 * (0.5 + 0.5 * Math.sin(TAU * (cyc * 2 + r * 0.2))));
-          out[1] = CAM.y + 0.5 * Math.sin(TAU * (cyc + r * 0.3));
+          // Past the viewer, never through the lens: a beam through the camera fills the whole frame.
+          out[0] = CAM.x + s * (2.2 + 2.4 * (0.5 + 0.5 * Math.sin(TAU * (cyc * 2 + r * 0.2))));
+          out[1] = CAM.y + 1.1 + 0.9 * Math.sin(TAU * (cyc + r * 0.3));
           out[2] = CAM.z;
           break;
         default: // FAN
@@ -183,7 +184,7 @@
       st.kick = Math.max(st.kick * Math.exp(-dt * 7), kick);
       st.snare = Math.max(st.snare * Math.exp(-dt * 9), snare);
       st.hat = Math.max(st.hat * Math.exp(-dt * 14), hat);
-      st.hit *= Math.exp(-dt * (safe ? 2.2 : 3.2));
+      st.hit *= Math.exp(-dt * (safe ? 3.5 : 6));
       st.bass += ((playing ? music.bands[1] : 0) - st.bass) * (1 - Math.exp(-dt * 10));
       st.ring += dt;
       if (kick > 0) {
@@ -245,7 +246,7 @@
       const beatPulse = hasGrid ? 0.5 + 0.5 * Math.exp(-music.beatPhase * 4) : 0.6 + 0.4 * st.kick;
 
       LS.rig.blackout(rig);
-      rig.haze = type === S.BREAK || type === 'idle' ? 0.7 : 0.6;
+      rig.haze = type === S.BREAK || type === 'idle' ? 0.7 : type === S.DROP ? 0.5 : 0.6;
 
       // ── Moving heads ──
       const glide = 1 - Math.exp(-dt * (opts.reducedMotion ? 1.5 : type === S.DROP ? 7 : 4));
@@ -280,7 +281,7 @@
         else if (type === S.BREAK || type === 'idle') on = f.row % 2 === 1 ? 1 : 0;
         else on = f.row === 2 ? 1 : 0;
         if (on <= 0) continue;
-        let amount = L * on * (type === S.BREAK || type === 'idle' ? 0.9 : beatPulse) * (type === S.DROP ? 1.5 : 1.1);
+        let amount = L * on * (type === S.BREAK || type === 'idle' ? 0.9 : beatPulse) * (type === S.DROP ? 1.25 : 1.1);
         if (type === S.BUILD && !safe && hasGrid) {
           // Flicker that doubles as the roll accelerates: quarters, eighths, sixteenths.
           const div = music.build < 0.4 ? 1 : music.build < 0.75 ? 2 : 4;
@@ -327,7 +328,7 @@
       const popLevel = type === S.DROP ? 1.3 : type === S.GROOVE ? 0.22 : 0;
       for (let b = 0; b < NBL; b++) {
         let v = safe ? 0 : st.snare * popLevel * ((b & 1) === (music.beat & 1) ? 1 : 0.5);
-        v += st.hit * (safe ? 1.2 : 3.2);
+        v += st.hit * (safe ? 1 : 2.4);
         rig.blinder[b] = v * master;
       }
       const flash = st.hit * st.hit * (safe ? 0.5 : 1.8) * master;

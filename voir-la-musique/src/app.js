@@ -11,6 +11,9 @@
   const { clamp, clamp01, damp } = LS.math;
   const $ = (id) => document.getElementById(id);
 
+  /** The whole-track analyser: analysis.js once it is complete, the compact one until then. */
+  const analyser = () => (LS.analysis && LS.analysis.analyze ? LS.analysis : LS.analysisInterim);
+
   // ?test=1 : nothing is stepped or drawn until a test asks for a frame (software WebGL is slow,
   // and a test needs frames that do not depend on wall-clock time).
   const TEST_MODE = new URLSearchParams(location.search).get('test') === '1';
@@ -464,7 +467,7 @@
       duration: loaded.buffer.duration,
       base: loaded.analysis,
       analysis: loaded.analysis,
-      sampler: LS.analysis.createSampler(loaded.analysis),
+      sampler: analyser().createSampler(loaded.analysis),
       truth: loaded.truth || null,
       grid: { tempoScale: 1, beatShift: 0, offsetSec: 0 },
     };
@@ -489,7 +492,7 @@
   }
 
   async function loadDemo() {
-    if (!LS.demo || !LS.analysis) {
+    if (!LS.demo || !analyser()) {
       toast("La démo n'est pas disponible dans cette version de la page.");
       return;
     }
@@ -499,7 +502,7 @@
     try {
       const demo = await LS.demo.render({ onProgress: (p) => token === loadToken && setProgress(p * 0.45) });
       if (token !== loadToken) return;
-      const analysis = await LS.analysis.analyze(demo.buffer, {
+      const analysis = await analyser().analyze(demo.buffer, {
         onProgress: (p, label) => token === loadToken && setProgress(0.45 + p * 0.55, label),
       });
       if (token !== loadToken) return;
@@ -514,7 +517,7 @@
 
   async function loadFile(file) {
     if (!file) return;
-    if (!LS.analysis) {
+    if (!analyser()) {
       toast("L'analyse n'est pas disponible dans cette version de la page.");
       return;
     }
@@ -538,7 +541,7 @@
     if (token !== loadToken) return;
     try {
       setProgress(0.2, 'Analyse du morceau');
-      const analysis = await LS.analysis.analyze(buffer, {
+      const analysis = await analyser().analyze(buffer, {
         onProgress: (p, label) => token === loadToken && setProgress(0.2 + p * 0.8, label),
       });
       if (token !== loadToken) return;
@@ -564,7 +567,7 @@
   // ── Tempo correction ───────────────────────────────────────────────────────────────────────
 
   function regrid(action) {
-    if (!track || !LS.analysis.adjustGrid) return;
+    if (!track || !analyser().adjustGrid) return;
     const g = track.grid;
     if (action === 'half') g.tempoScale *= 0.5;
     else if (action === 'double') g.tempoScale *= 2;
@@ -579,8 +582,8 @@
     g.tempoScale = clamp(g.tempoScale, 0.25, 4);
     try {
       // Always re-derive from the detected grid, so corrections do not pile up rounding errors.
-      track.analysis = LS.analysis.adjustGrid(track.base, g);
-      track.sampler = LS.analysis.createSampler(track.analysis);
+      track.analysis = analyser().adjustGrid(track.base, g);
+      track.sampler = analyser().createSampler(track.analysis);
       resetShow();
       updateTempoReadout();
       drawTimeline();
@@ -1091,8 +1094,8 @@
     const support = liveSupport();
     $('btn-mic').hidden = !support.mic;
     $('btn-tab').hidden = !support.tab;
-    $('btn-demo').disabled = !(LS.demo && LS.analysis);
-    $('btn-file').disabled = !LS.analysis;
+    $('btn-demo').disabled = !(LS.demo && analyser());
+    $('btn-file').disabled = !analyser();
 
     // Clicking the hall closes an open popover.
     stage.addEventListener('pointerdown', closePopovers);
