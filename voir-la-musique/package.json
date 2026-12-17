@@ -1,0 +1,11 @@
+{
+  "name": "voir-la-musique",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Salle de lumière pilotée par la musique — prototype navigateur, sans build ni dépendance.",
+  "type": "commonjs",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "start": "python3 -m http.server 8080"
+  }
+}
