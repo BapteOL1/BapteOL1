@@ -19,40 +19,9 @@ try {
   /* Playwright is not installed: every test below is skipped */
 }
 const skip = lib ? false : 'Playwright is not installed';
+const { writeClickTrack } = require('./lib/click-track.js');
 const PAGE = process.env.VLM_PAGE || (lib && lib.fileUrl('index.html'));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** A 16-bit mono WAV with a kick on every beat: something real for the file input to decode. */
-function writeClickTrack(file, seconds, bpm) {
-  const sampleRate = 44100;
-  const n = Math.floor(seconds * sampleRate);
-  const pcm = new Float32Array(n);
-  const beat = 60 / bpm;
-  for (let b = 0; b * beat < seconds - 0.3; b++) {
-    const start = Math.floor(b * beat * sampleRate);
-    let phase = 0;
-    for (let i = 0; i < 0.25 * sampleRate && start + i < n; i++) {
-      const t = i / sampleRate;
-      phase += (2 * Math.PI * (48 + 100 * Math.exp(-t * 40))) / sampleRate;
-      pcm[start + i] += Math.sin(phase) * Math.exp(-t * 14) * 0.8;
-    }
-  }
-  const out = Buffer.alloc(44 + n * 2);
-  out.write('RIFF', 0);
-  out.writeUInt32LE(36 + n * 2, 4);
-  out.write('WAVEfmt ', 8);
-  out.writeUInt32LE(16, 16);
-  out.writeUInt16LE(1, 20);
-  out.writeUInt16LE(1, 22);
-  out.writeUInt32LE(sampleRate, 24);
-  out.writeUInt32LE(sampleRate * 2, 28);
-  out.writeUInt16LE(2, 32);
-  out.writeUInt16LE(16, 34);
-  out.write('data', 36);
-  out.writeUInt32LE(n * 2, 40);
-  for (let i = 0; i < n; i++) out.writeInt16LE(Math.round(Math.max(-1, Math.min(1, pcm[i])) * 32767), 44 + i * 2);
-  fs.writeFileSync(file, out);
-}
 
 /** Mean luminance (0 … 255) of what the stage canvas shows right after `frameAt(t)`. */
 function frameLuminance(page, t) {
@@ -62,7 +31,7 @@ function frameLuminance(page, t) {
     probe.width = 96;
     probe.height = 54;
     const g = probe.getContext('2d');
-    g.drawImage(document.getElementById('stage'), 0, 0, probe.width, probe.height);
+    g.drawImage(window.__ls.canvas, 0, 0, probe.width, probe.height);
     const data = g.getImageData(0, 0, probe.width, probe.height).data;
     let sum = 0;
     for (let i = 0; i < data.length; i += 4) sum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
@@ -255,6 +224,24 @@ test('the page, end to end', { skip, timeout: 600000 }, async (t) => {
     const dropLum = await mean(drop);
     const quietLum = await mean(quiet);
     assert.ok(dropLum > quietLum * 1.3, `drop ${dropLum.toFixed(1)} vs ${quiet.type} ${quietLum.toFixed(1)}`);
+
+    // "Mouvement réduit" promises no flash: the instant of the drop must not fire the room flash.
+    const burst = (reduced) =>
+      still.evaluate(
+        ([time, on]) => {
+          const ls = window.__ls;
+          ls.settings.reducedMotion = on;
+          ls.settings.strobe = !on;
+          ls.frameAt(time);
+          const rig = ls.rig;
+          return { flash: Math.max(...rig.flash), blinder: Math.max(...rig.blinder) };
+        },
+        [drop.start + 0.03, reduced]
+      );
+    const calm = await burst(true);
+    assert.ok(calm.flash < 0.02, `no room flash at the drop with reduced motion (${calm.flash})`);
+    const full = await burst(false);
+    assert.ok(full.flash > 0.2 || full.blinder > 0.5, `the drop still hits when nothing is reduced (flash ${full.flash}, blinders ${full.blinder})`);
     assert.deepEqual(stillErrors, []);
     await still.close();
   });

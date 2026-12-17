@@ -1,8 +1,9 @@
 /*
  * Voir la musique — app.js
  * The page shell. It loads music (the built-in demo, a file, or a live input), keeps the audio
- * clock, runs the frame loop  music state → director → renderer,  and drives the chrome: start
- * card, loading bar, transport with a timeline of the detected sections, settings, tempo correction.
+ * clock, runs the frame loop  music state → director → renderer  in the room the viewer chose, and
+ * drives the chrome: start card, loading bar, transport with a timeline of the detected sections,
+ * settings, tempo correction.
  */
 (function () {
   'use strict';
@@ -21,7 +22,7 @@
   // ── Settings: the only state kept between visits ───────────────────────────────────────────
 
   const SETTINGS_KEY = 'voir-la-musique.settings.v1';
-  const settings = { intensity: 0.85, strobe: true, palette: 'auto', quality: 'auto', syncMs: 0, reducedMotion: false };
+  const settings = { venue: 'dome', intensity: 0.85, strobe: true, palette: 'auto', quality: 'auto', syncMs: 0, reducedMotion: false };
 
   if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     settings.reducedMotion = true;
@@ -30,12 +31,14 @@
 
   function restoreSettings(saved) {
     if (!saved || typeof saved !== 'object') return;
+    if (typeof saved.venue === 'string') settings.venue = saved.venue;
     if (typeof saved.intensity === 'number') settings.intensity = clamp(saved.intensity, 0.1, 1);
     if (typeof saved.strobe === 'boolean') settings.strobe = saved.strobe;
     if (typeof saved.palette === 'string') settings.palette = saved.palette;
     if (['auto', '0', '1', '2'].indexOf(String(saved.quality)) >= 0) settings.quality = String(saved.quality);
     if (typeof saved.syncMs === 'number') settings.syncMs = clamp(saved.syncMs, -200, 400);
     if (typeof saved.reducedMotion === 'boolean') settings.reducedMotion = saved.reducedMotion;
+    if (settings.reducedMotion) settings.strobe = false; // the two exclude each other
   }
 
   function saveSettings() {
@@ -46,44 +49,159 @@
     }
   }
 
-  // ── Stage: rig, music state, view ──────────────────────────────────────────────────────────
+  // ── Stage: music state, rooms, view ────────────────────────────────────────────────────────
 
-  const stage = $('stage');
-  const rig = LS.createRigState();
   const music = LS.createMusicState();
   const view = { x: LS.CAMERA.x, y: LS.CAMERA.y, z: LS.CAMERA.z, yaw: 0, pitch: 0, roll: 0, fovY: LS.CAMERA.fovY };
   const showOpts = { intensity: 0.85, strobe: true, palette: 'auto', reducedMotion: false };
-  let renderer = null;
+
+  /**
+   * The rooms the show can play in. Each has a canvas of its own (a canvas belongs to one WebGL
+   * context); its renderer, director and state are created the first time the room is entered.
+   *   wideFov  degrees that stay visible horizontally on an upright phone (the vertical field widens)
+   *   pitch    how far the viewer may look down and up, radians
+   */
+  const VENUES = [
+    {
+      id: 'dome',
+      label: 'Le Dôme',
+      detail: 'écran géant et formes',
+      canvas: $('stage-dome'),
+      available: () => !!(LS.DOME && LS.createDomeState && LS.domeRenderer && LS.domeDirector),
+      camera: () => LS.DOME.camera,
+      wideFov: 74,
+      maxFov: 104,
+      pitch: [-0.45, 1.5],
+      createRenderer: (canvas) => LS.domeRenderer.create(canvas, {}),
+      createState: () => LS.createDomeState(),
+      directors: () => LS.domeDirector,
+    },
+    {
+      id: 'hall',
+      label: 'Le Tunnel',
+      detail: 'faisceaux et lasers',
+      canvas: $('stage'),
+      available: () => !!(LS.renderer && (LS.director || LS.directorInterim)),
+      camera: () => LS.CAMERA,
+      wideFov: 62,
+      maxFov: 96,
+      pitch: [-1.2, 1.3],
+      createRenderer: (canvas) => LS.renderer.create(canvas, {}),
+      createState: () => LS.createRigState(),
+      directors: () => LS.director || LS.directorInterim,
+    },
+  ];
+
+  let venue = null; // the room on screen …
+  let renderer = null; // … and its renderer, director and state
   let director = null;
+  let rig = null;
 
   /** 'idle' (start card) | 'loading' | 'track' | 'live' */
   let mode = 'idle';
   let track = null;
+
+  /** Where the gaze rests in the room on screen: the hall is looked at level, the dome slightly upward. */
+  const restPitch = () => (venue && venue.camera().pitch) || 0.02;
+  const usableVenues = () => VENUES.filter((v) => v.available() && !v.failed);
 
   function fatal(message) {
     $('fatal-text').textContent = message;
     $('fatal').hidden = false;
   }
 
-  function initStage() {
-    const Director = LS.director || LS.directorInterim;
-    if (!LS.renderer || !Director) {
-      fatal("Une partie de la page n'a pas pu se charger. Recharge-la.");
-      return false;
-    }
+  /** Create what a room needs to be drawn. False if it cannot be drawn on this device. */
+  function buildVenue(v) {
+    if (v.renderer) return true;
+    if (v.failed || !v.available()) return false;
     try {
-      renderer = LS.renderer.create(stage, {});
+      v.renderer = v.createRenderer(v.canvas);
+      v.director = v.directors().create({ seed: 1 });
+      v.state = v.createState();
+      return true;
     } catch (e) {
       console.error(e);
-      fatal(
-        /^webgl2-unavailable/.test(String(e && e.message))
-          ? "Ce navigateur n'offre pas WebGL 2, nécessaire pour dessiner la salle. Essaie avec une version récente de Chrome, Safari, Edge ou Firefox."
-          : "Le rendu 3D n'a pas pu démarrer sur cet appareil. Essaie un autre navigateur."
-      );
+      v.failed = true;
+      v.error = String((e && e.message) || e);
+      try {
+        if (v.renderer) v.renderer.dispose();
+      } catch (err) {
+        /* nothing left to free */
+      }
+      v.renderer = v.director = v.state = null;
       return false;
     }
-    director = Director.create({ seed: 1 });
+  }
+
+  /** Enter a room. Returns false, and stays in the current one, if that room cannot be drawn. */
+  function enterVenue(id) {
+    const next = VENUES.find((v) => v.id === id);
+    if (!next) return false;
+    if (next === venue) return true;
+    if (!buildVenue(next)) return false;
+    if (venue) venue.canvas.hidden = true;
+    venue = next;
+    venue.canvas.hidden = false;
+    renderer = venue.renderer;
+    director = venue.director;
+    rig = venue.state;
+    director.reset();
+    const cam = venue.camera();
+    view.x = cam.x;
+    view.y = cam.y;
+    view.z = cam.z;
+    travel.z = cam.z;
+    travel.x = 0;
+    look.yaw = look.targetYaw = 0;
+    look.pitch = look.targetPitch = restPitch();
+    look.zoom = 1;
+    fillPalettes();
+    applyQuality();
     return true;
+  }
+
+  /** The viewer picks a room. */
+  function chooseVenue(id) {
+    if (!venue || venue.id === id) return;
+    if (enterVenue(id)) {
+      settings.venue = id;
+      saveSettings();
+      if (mode === 'loading') warmVenue();
+    } else {
+      toast("Cette salle ne peut pas s'afficher sur cet appareil.");
+    }
+    syncSettingsUi();
+  }
+
+  function initStage() {
+    // The room asked for, or failing that any room this device can draw.
+    const wanted = [settings.venue].concat(VENUES.map((v) => v.id));
+    for (let i = 0; i < wanted.length; i++) {
+      if (enterVenue(wanted[i])) {
+        settings.venue = venue.id;
+        return true;
+      }
+    }
+    const errors = VENUES.map((v) => v.error || '').join(' ');
+    fatal(
+      !VENUES.some((v) => v.available())
+        ? "Une partie de la page n'a pas pu se charger. Recharge-la."
+        : /webgl2-unavailable/.test(errors)
+          ? "Ce navigateur n'offre pas WebGL 2, nécessaire pour dessiner la salle. Essaie avec une version récente de Chrome, Safari, Edge ou Firefox."
+          : "Le rendu 3D n'a pas pu démarrer sur cet appareil. Essaie un autre navigateur."
+    );
+    return false;
+  }
+
+  /** Compile every shader of the room while a loading bar is on screen, not on the first drop. */
+  function warmVenue() {
+    if (!venue || venue.warm || !renderer || typeof renderer.warmUp !== 'function') return;
+    venue.warm = true;
+    try {
+      renderer.warmUp();
+    } catch (e) {
+      console.error(e);
+    }
   }
 
   function syncShowOpts() {
@@ -102,15 +220,17 @@
   const pixelRatio = () => Math.min(window.devicePixelRatio || 1, 2);
 
   function applySize() {
-    size.cssW = stage.clientWidth || window.innerWidth;
-    size.cssH = stage.clientHeight || window.innerHeight;
+    if (!venue) return;
+    size.cssW = venue.canvas.clientWidth || window.innerWidth;
+    size.cssH = venue.canvas.clientHeight || window.innerHeight;
     const k = pixelRatio() * size.scale;
-    if (renderer) renderer.resize(Math.max(2, Math.round(size.cssW * k)), Math.max(2, Math.round(size.cssH * k)));
-    // On a narrow (portrait) screen the hall would look like a corridor: widen the vertical field
-    // of view until about 62° are visible horizontally.
+    renderer.resize(Math.max(2, Math.round(size.cssW * k)), Math.max(2, Math.round(size.cssH * k)));
+    // On a narrow (portrait) screen the room would look like a corridor: widen the vertical field
+    // of view until enough of it is visible horizontally.
+    const fovY = venue.camera().fovY;
     const aspect = size.cssW / Math.max(1, size.cssH);
-    const needed = (2 * Math.atan(Math.tan((31 * Math.PI) / 180) / aspect) * 180) / Math.PI;
-    look.fitFov = clamp(Math.max(LS.CAMERA.fovY, needed), LS.CAMERA.fovY, 96);
+    const needed = (2 * Math.atan(Math.tan((venue.wideFov * Math.PI) / 360) / aspect) * 180) / Math.PI;
+    look.fitFov = clamp(Math.max(fovY, needed), fovY, venue.maxFov);
   }
 
   function initialQuality() {
@@ -168,16 +288,18 @@
 
   const look = { yaw: 0, pitch: 0.02, targetYaw: 0, targetPitch: 0.02, zoom: 1, fitFov: LS.CAMERA.fovY, dragging: false, x: 0, y: 0, drift: 0 };
 
-  // The music carries the viewer through the hall: forward while it plays, back as tension builds,
-  // and a fast push through a portal when the drop lands. It stays behind the nearest row of moving
-  // heads, whose crossing beams would otherwise fill the lens.
+  // In the hall the music carries the viewer: forward while it plays, back as tension builds, and a
+  // fast push through a portal when the drop lands. It stays behind the nearest row of moving
+  // heads, whose crossing beams would otherwise fill the lens. In the dome the viewer stands still:
+  // there it is the world on the screen that moves.
   const travel = { z: LS.CAMERA.z, x: 0 };
 
   function updateTravel(dt) {
-    let z = LS.CAMERA.z;
+    const cam = venue.camera();
+    let z = cam.z;
     let x = 0;
     let rate = 0.7;
-    if (!settings.reducedMotion && music.playing) {
+    if (venue.id === 'hall' && !settings.reducedMotion && music.playing) {
       const type = music.sectionType;
       const p = music.sectionProgress;
       if (music.live) z = LS.CAMERA.z - 2.5 * music.energy;
@@ -193,7 +315,8 @@
     travel.z = damp(travel.z, z, rate, dt);
     travel.x = damp(travel.x, x, 1.5, dt);
     view.z = travel.z;
-    view.x = LS.CAMERA.x + travel.x;
+    view.x = cam.x + travel.x;
+    view.y = cam.y;
   }
 
   function updateView(dt) {
@@ -208,10 +331,14 @@
     }
     view.yaw = look.yaw + sway;
     view.pitch = look.pitch;
-    view.fovY = clamp(look.fitFov * look.zoom, 35, 100);
+    view.fovY = clamp(look.fitFov * look.zoom, 35, 104);
   }
 
   function bindLook() {
+    VENUES.forEach((v) => bindLookOn(v.canvas));
+  }
+
+  function bindLookOn(stage) {
     stage.addEventListener('pointerdown', (e) => {
       look.dragging = true;
       look.x = e.clientX;
@@ -228,7 +355,7 @@
       const radPerPx = ((view.fovY * Math.PI) / 180) / Math.max(1, size.cssH);
       // Dragging pulls the picture with the finger: drag right to see what is on the left.
       look.targetYaw -= (e.clientX - look.x) * radPerPx;
-      look.targetPitch = clamp(look.targetPitch + (e.clientY - look.y) * radPerPx, -1.2, 1.3);
+      look.targetPitch = clamp(look.targetPitch + (e.clientY - look.y) * radPerPx, venue.pitch[0], venue.pitch[1]);
       look.x = e.clientX;
       look.y = e.clientY;
     });
@@ -241,7 +368,7 @@
     stage.addEventListener('dblclick', () => {
       // Come back by the short way round, however far the viewer has turned.
       look.targetYaw = Math.round(look.yaw / (2 * Math.PI)) * 2 * Math.PI;
-      look.targetPitch = 0.02;
+      look.targetPitch = restPitch();
       look.zoom = 1;
     });
     stage.addEventListener(
@@ -266,14 +393,22 @@
       ctx = new AC({ latencyHint: 'interactive' });
       masterGain = ctx.createGain();
       masterGain.connect(ctx.destination);
-      try {
-        // iOS: play even when the ring/silent switch is on silent, like a music app.
-        if (navigator.audioSession) navigator.audioSession.type = 'playback';
-      } catch (e) {
-        /* optional */
-      }
+      // The system can take the output away (a call, the screen lock, headphones unplugged): show
+      // the track as paused then, instead of a frozen show that still claims to play.
+      ctx.addEventListener('statechange', () => {
+        if (ctx.state !== 'running' && transport.playing) pause();
+      });
     }
     return ctx;
+  }
+
+  /** iOS/Safari: 'playback' sounds even with the ring switch on silent, but forbids capture. */
+  function sessionType(type) {
+    try {
+      if (navigator.audioSession) navigator.audioSession.type = type;
+    } catch (e) {
+      /* optional */
+    }
   }
 
   /** Call from every click that may lead to sound: browsers only let audio start inside a user gesture. */
@@ -344,6 +479,7 @@
       transport.offset = 0;
       resetShow();
     }
+    sessionType('playback');
     const source = c.createBufferSource();
     source.buffer = track.buffer;
     source.connect(masterGain);
@@ -364,7 +500,9 @@
 
   function pause() {
     if (!transport.playing) return;
-    transport.offset = currentTime();
+    // The audio position, not the light clock, which runs late by the sync delay and the output latency:
+    // resuming from the light clock would replay (or skip) that much music.
+    transport.offset = clamp(transport.offset + Math.max(0, ctx.currentTime - transport.startedAt), 0, track.duration);
     stopSource();
     transport.playing = false;
     holdScreen(false);
@@ -390,7 +528,9 @@
     transport.offset = t;
     transport.lastTime = t;
     resetShow();
-    if (wasPlaying) play();
+    if (!wasPlaying) return;
+    if (t >= track.duration - 0.05) finish(); // play() would read this position as "start over"
+    else play();
   }
 
   function togglePlay() {
@@ -437,6 +577,7 @@
     $('live-badge').hidden = next !== 'live';
     $('topbar').hidden = next === 'idle'; // the start card already carries the title
     $('timeline').setAttribute('aria-hidden', next === 'live' ? 'true' : 'false');
+    $('timeline').tabIndex = next === 'live' ? -1 : 0;
     $('chip-bpm').disabled = next !== 'track';
     $('btn-new').textContent = next === 'live' ? 'Arrêter' : 'Autre morceau';
     closePopovers();
@@ -456,12 +597,14 @@
     $('loading-label').textContent = label;
     $('loading-bar').style.width = '0%';
     $('loading-eta').textContent = '';
+    setTimeout(warmVenue, 40); // once the card is painted
   }
 
   function setProgress(fraction, label) {
     const p = clamp01(fraction);
     $('loading-bar').style.width = (p * 100).toFixed(1) + '%';
-    if (label) $('loading-label').textContent = label;
+    // The label is a live region: only touch it when the stage of the work changes.
+    if (label && $('loading-label').textContent !== label) $('loading-label').textContent = label;
     const elapsed = (performance.now() - loadingUi.startedAt) / 1000;
     let text = Math.round(p * 100) + ' %';
     if (p > 0.08 && p < 0.995 && elapsed > 0.5) {
@@ -550,6 +693,9 @@
       toast("L'analyse n'est pas disponible dans cette version de la page.");
       return;
     }
+    const resume = transport.playing; // a file that fails gives the current track back as it was
+    pause();
+    stopLive();
     const token = ++loadToken;
     showLoading('Lecture du fichier');
     let buffer;
@@ -562,8 +708,11 @@
       console.error(e);
       if (token !== loadToken) return;
       setMode(track ? 'track' : 'idle');
+      if (resume) play();
       toast(
-        "Ce fichier ne peut pas être lu. Les titres téléchargés depuis Apple Music, Spotify ou Deezer sont protégés : utilise un MP3, M4A, WAV ou FLAC que tu possèdes."
+        file.size > 80 * 1024 * 1024
+          ? "Ce fichier ne peut pas être lu ici. Si c'est un mix de plus d'une heure et demie, il est trop long : essaie un morceau seul. Les titres protégés (Apple Music, Spotify, Deezer) ne passent pas non plus."
+          : "Ce fichier ne peut pas être lu. Les titres téléchargés depuis Apple Music, Spotify ou Deezer sont protégés : utilise un MP3, M4A, WAV ou FLAC que tu possèdes."
       );
       return;
     }
@@ -579,6 +728,7 @@
       console.error(e);
       if (token !== loadToken) return;
       setMode(track ? 'track' : 'idle');
+      if (resume) play();
       toast("L'analyse de ce morceau a échoué. Essaie un autre fichier.");
     }
   }
@@ -667,6 +817,7 @@
       tab:
         base &&
         typeof md.getDisplayMedia === 'function' &&
+        !!navigator.userAgentData && // only Chromium captures the sound of a tab
         allowed('display-capture') &&
         !(window.matchMedia && window.matchMedia('(pointer: coarse)').matches),
     };
@@ -712,6 +863,7 @@
           return;
         }
       } else {
+        sessionType('auto'); // WebKit refuses the microphone while the session is typed 'playback'
         stream = await navigator.mediaDevices.getUserMedia({
           // Music, not speech: the voice clean-up filters would flatten the beat.
           audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
@@ -849,17 +1001,31 @@
     return !$('settings').hidden || !$('tempo').hidden;
   }
 
+  const POPOVER_TRIGGER = { settings: 'btn-settings', tempo: 'chip-bpm' };
+
   function closePopovers() {
     $('settings').hidden = true;
     $('tempo').hidden = true;
+    $('btn-settings').setAttribute('aria-expanded', 'false');
+    $('chip-bpm').setAttribute('aria-expanded', 'false');
   }
 
-  function togglePopover(id) {
+  function togglePopover(id, byKeyboard) {
     const el = $(id);
     const open = el.hidden;
     closePopovers();
     layoutPopovers();
     el.hidden = !open;
+    $(POPOVER_TRIGGER[id]).setAttribute('aria-expanded', String(open));
+    // Someone who opened it from the keyboard continues inside it, not three stops further.
+    if (open && byKeyboard) {
+      const controls = el.querySelectorAll('input:not([disabled]), select:not([disabled]), button:not([disabled])');
+      for (let i = 0; i < controls.length; i++) {
+        if (!controls[i].getClientRects().length) continue; // inside a hidden field
+        controls[i].focus();
+        break;
+      }
+    }
   }
 
   function updatePlayButton() {
@@ -905,6 +1071,7 @@
         const t = currentTime();
         $('time').textContent = formatTime(t) + ' / ' + formatTime(track.duration);
         $('timeline').setAttribute('aria-valuenow', String(Math.round((t / Math.max(0.001, track.duration)) * 100)));
+        $('timeline').setAttribute('aria-valuetext', formatTime(t) + ' sur ' + formatTime(track.duration));
       } else {
         $('time').textContent = formatTime(music.time);
         $('chip-bpm').textContent = music.bpm > 0 ? Math.round(music.bpm) + ' BPM' : '– BPM';
@@ -988,12 +1155,16 @@
   function bindTimeline() {
     const canvas = $('timeline');
     let scrubbing = false;
+    let resumeAfter = false;
     let lastSeek = 0;
+    let lastX = NaN; // where the last applied seek was asked
     const seekTo = (e, force) => {
       if (mode !== 'track' || !track) return;
       const now = performance.now();
       if (!force && now - lastSeek < 90) return; // each seek restarts the audio source
+      if (Math.abs(e.clientX - lastX) < 1) return; // same place: do not restart the audio again
       lastSeek = now;
+      lastX = e.clientX;
       const rect = canvas.getBoundingClientRect();
       seek(clamp01((e.clientX - rect.left) / Math.max(1, rect.width)) * track.duration);
       drawTimeline();
@@ -1001,6 +1172,8 @@
     canvas.addEventListener('pointerdown', (e) => {
       wakeAudio();
       scrubbing = true;
+      resumeAfter = transport.playing;
+      lastX = NaN;
       try {
         canvas.setPointerCapture(e.pointerId);
       } catch (err) {
@@ -1011,6 +1184,8 @@
     canvas.addEventListener('pointermove', (e) => scrubbing && seekTo(e, false));
     const end = (e) => {
       if (scrubbing && e.type === 'pointerup') seekTo(e, true);
+      // A scrub that ran past the end stopped the track: coming back from there resumes it.
+      if (scrubbing && resumeAfter && track && !transport.playing && transport.offset < track.duration - 0.05) play();
       scrubbing = false;
     };
     canvas.addEventListener('pointerup', end);
@@ -1031,7 +1206,6 @@
     $('set-strobe').checked = settings.strobe;
     $('start-strobe').checked = settings.strobe;
     $('set-motion').checked = settings.reducedMotion;
-    $('set-strobe').disabled = settings.reducedMotion;
     $('set-sync').value = String(settings.syncMs);
     $('out-sync').textContent = (settings.syncMs > 0 ? '+' : '') + settings.syncMs + ' ms';
     $('set-quality').value = settings.quality;
@@ -1041,17 +1215,50 @@
       settings.palette = 'auto';
       palette.value = 'auto';
     }
+    if (venue) $('set-venue').value = venue.id;
+    const rooms = $('start-venue').querySelectorAll('[data-venue]');
+    for (let i = 0; i < rooms.length; i++) {
+      const room = VENUES.find((v) => v.id === rooms[i].dataset.venue);
+      rooms[i].setAttribute('aria-pressed', String(room === venue));
+      rooms[i].disabled = !!room.failed;
+    }
   }
 
-  function bindSettings() {
-    const palettes = ((LS.director || LS.directorInterim || {}).PALETTES) || [];
+  /** The colour choices are those of the director of the room on screen. */
+  function fillPalettes() {
     const select = $('set-palette');
+    while (select.options.length > 1) select.remove(1);
+    const palettes = (venue && venue.directors().PALETTES) || [];
     for (let i = 0; i < palettes.length; i++) {
       const option = document.createElement('option');
       option.value = palettes[i].id;
       option.textContent = palettes[i].label;
       select.appendChild(option);
     }
+  }
+
+  function bindSettings() {
+    const select = $('set-palette');
+    // Rooms: a pair of buttons on the start card and a list in the settings, when there is a choice.
+    const rooms = usableVenues();
+    $('start-venue').hidden = $('field-venue').hidden = rooms.length < 2;
+    for (let i = 0; i < rooms.length; i++) {
+      const option = document.createElement('option');
+      option.value = rooms[i].id;
+      option.textContent = rooms[i].label + ' — ' + rooms[i].detail;
+      $('set-venue').appendChild(option);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'chip';
+      button.dataset.venue = rooms[i].id;
+      button.textContent = rooms[i].label;
+      $('start-venue').appendChild(button);
+    }
+    $('set-venue').addEventListener('change', (e) => chooseVenue(e.target.value));
+    $('start-venue').addEventListener('click', (e) => {
+      const button = e.target.closest('[data-venue]');
+      if (button) chooseVenue(button.dataset.venue);
+    });
     const changed = () => {
       syncSettingsUi();
       saveSettings();
@@ -1066,6 +1273,7 @@
     });
     const strobe = (e) => {
       settings.strobe = e.target.checked;
+      if (settings.strobe) settings.reducedMotion = false; // the two exclude each other, in both directions
       changed();
     };
     $('set-strobe').addEventListener('change', strobe);
@@ -1111,8 +1319,9 @@
     $('btn-tab').addEventListener('click', () => startLive('tab'));
     $('btn-play').addEventListener('click', togglePlay);
     $('btn-new').addEventListener('click', backToStart);
-    $('btn-settings').addEventListener('click', () => togglePopover('settings'));
-    $('chip-bpm').addEventListener('click', () => mode === 'track' && togglePopover('tempo'));
+    // A click whose detail is 0 comes from the keyboard.
+    $('btn-settings').addEventListener('click', (e) => togglePopover('settings', e.detail === 0));
+    $('chip-bpm').addEventListener('click', (e) => mode === 'track' && togglePopover('tempo', e.detail === 0));
     $('tempo').addEventListener('click', (e) => {
       const button = e.target.closest('[data-grid]');
       if (button) regrid(button.dataset.grid);
@@ -1126,8 +1335,37 @@
     $('btn-demo').disabled = !(LS.demo && analyser());
     $('btn-file').disabled = !analyser();
 
-    // Clicking the hall closes an open popover.
-    stage.addEventListener('pointerdown', closePopovers);
+    // A button pressed with the mouse or a finger must not keep the focus: Space would press it
+    // again instead of pausing. Keyboard activation (detail 0) keeps its place.
+    document.addEventListener('click', (e) => {
+      const button = e.detail > 0 && e.target.closest && e.target.closest('button');
+      if (button) button.blur();
+    });
+
+    // Clicking the room closes an open popover.
+    VENUES.forEach((v) => v.canvas.addEventListener('pointerdown', closePopovers));
+
+    // A tap that wakes the faded chrome must not also press the button that was hidden under the
+    // finger. Registered in the capture phase, to read the faded state before it is cleared below.
+    let wakingTap = false;
+    window.addEventListener(
+      'pointerdown',
+      () => {
+        wakingTap = document.body.classList.contains('immersed');
+      },
+      true
+    );
+    window.addEventListener(
+      'click',
+      (e) => {
+        if (wakingTap && e.detail > 0 && e.target.closest && e.target.closest('.chrome')) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        wakingTap = false;
+      },
+      true
+    );
 
     ['pointermove', 'pointerdown', 'keydown', 'touchstart'].forEach((type) =>
       window.addEventListener(type, noteActivity, { passive: true })
@@ -1135,9 +1373,13 @@
 
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        // Closing from inside a popover hands the focus back to the button that opened it.
+        const inside = document.activeElement && document.activeElement.closest('.popover');
         closePopovers();
+        if (inside) $(POPOVER_TRIGGER[inside.id]).focus();
         return;
       }
+      if (e.ctrlKey || e.metaKey || e.altKey) return; // browser and system shortcuts are not ours
       // Keys typed into a control belong to that control.
       const tag = e.target && e.target.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
@@ -1145,7 +1387,7 @@
         if (tag === 'BUTTON') return; // the button handles its own activation
         if (mode === 'track') {
           e.preventDefault();
-          togglePlay();
+          if (!e.repeat) togglePlay(); // a held key must not toggle thirty times a second
         }
       } else if (e.key === 'ArrowRight' && mode === 'track') {
         seek(currentTime() + 5);
@@ -1191,7 +1433,8 @@
       size.slow = 0;
       size.fast = 0;
       size.avg = 1 / 60;
-      if (!document.hidden && transport.playing) holdScreen(true);
+      // The browser drops the wake lock of a hidden tab: take it back, in live mode too.
+      if (!document.hidden && (transport.playing || mode === 'live')) holdScreen(true);
     });
   }
 
@@ -1204,11 +1447,12 @@
   function frameAt(t) {
     const step = 1 / 60;
     syncShowOpts();
-    director.reset();
+    // A fresh director: reset() may keep clocks and phases, and a still must not depend on the past.
+    venue.director = director = venue.directors().create({ seed: 1 });
     view.yaw = 0;
-    view.pitch = 0.02;
+    view.pitch = restPitch();
     view.fovY = look.fitFov;
-    travel.z = LS.CAMERA.z;
+    travel.z = venue.camera().z;
     travel.x = 0;
     if (mode === 'track' && track) {
       track.sampler.reset();
@@ -1247,7 +1491,10 @@
     bindSettings();
     syncSettingsUi();
     setMode('idle');
-    if (!ok) return;
+    if (!ok) {
+      $('start').hidden = true; // nothing behind the message may be reached
+      return;
+    }
 
     bindLook();
     bindTimeline();
@@ -1261,8 +1508,25 @@
   window.__ls = {
     settings,
     music,
-    rig,
     view,
+    /** The state the director writes for the room on screen (a RigState in the hall, a DomeState in the dome). */
+    get rig() {
+      return rig;
+    },
+    get venue() {
+      return venue ? venue.id : '';
+    },
+    get venues() {
+      return usableVenues().map((v) => v.id);
+    },
+    /** The canvas of the room on screen. */
+    get canvas() {
+      return venue ? venue.canvas : null;
+    },
+    get renderer() {
+      return renderer;
+    },
+    setVenue: chooseVenue,
     get mode() {
       return mode;
     },

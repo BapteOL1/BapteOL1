@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Voir la musique</title>
-<meta name="claude:search" content="Voir la musique est une salle de lumière en 3D qui joue un morceau en lumière : faisceaux, portiques LED, lasers et stroboscopes calés sur le tempo et la structure du titre. On lance la démo ou on charge son propre fichier audio, puis on regarde autour de soi dans une salle sombre et brumeuse. Visualiseur musical, light show, jeu de lumière, VJ, club.">
+<meta name="claude:search" content="Voir la musique joue un morceau en lumière dans une salle en 3D, calée sur le tempo et la structure du titre. Deux salles : le Dôme, une arène dont toute la voûte est un écran LED géant où passent des formes géométriques, avec foule, projecteurs et lasers ; et le Tunnel, une salle de faisceaux, de portiques LED et de stroboscopes. On lance la démo ou on charge son propre fichier audio, puis on regarde autour de soi. Visualiseur musical, light show, jeu de lumière, VJ, concert immersif.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=DM+Mono&family=DM+Sans:wght@400;600&family=Sora:wght@800&display=swap" rel="stylesheet">
@@ -27,7 +27,6 @@
     --border-bright: #2a4570;
     --text: #f0ece4;
     --text-muted: rgba(240, 236, 228, 0.62);
-    --text-dim: rgba(240, 236, 228, 0.34);
     --glass: rgba(10, 22, 40, 0.74);
     --font-title: 'Sora', 'Avenir Next', 'Segoe UI', system-ui, sans-serif;
     --font-body: 'DM Sans', 'Helvetica Neue', Arial, system-ui, sans-serif;
@@ -55,18 +54,19 @@
   }
   [hidden] { display: none !important; }
 
-  #stage {
+  /* One canvas per room; only the room on screen is shown. */
+  .stage {
     position: fixed; inset: 0; width: 100%; height: 100%; display: block;
     background: var(--obsidian); touch-action: none; cursor: grab;
   }
-  #stage.dragging { cursor: grabbing; }
+  .stage.dragging { cursor: grabbing; }
 
   /* ── Type ── */
   h1 { font: 800 30px/1.15 var(--font-title); margin: 0; letter-spacing: -0.01em; text-wrap: balance; }
   .label { font: 400 11px/1.3 var(--font-label); letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-muted); margin: 0; }
   .mono { font: 400 13px/1.3 var(--font-label); font-variant-numeric: tabular-nums; }
   .lede { margin: 0; color: var(--text-muted); max-width: 44ch; }
-  .hint { margin: 0; font-size: 13px; color: var(--text-dim); max-width: 46ch; }
+  .hint { margin: 0; font-size: 13px; color: var(--text-muted); max-width: 46ch; }
 
   /* ── Surfaces ── */
   .card {
@@ -79,7 +79,7 @@
   }
   .chrome { transition: opacity 0.5s ease; }
   body.immersed .chrome { opacity: 0; pointer-events: none; }
-  body.immersed #stage { cursor: none; }
+  body.immersed .stage { cursor: none; }
 
   /* ── Buttons ── */
   button { font: inherit; color: inherit; }
@@ -111,12 +111,19 @@
     position: fixed; left: calc(24px + var(--safe-left)); bottom: calc(24px + var(--safe-bottom));
     width: min(430px, calc(100% - 2 * var(--gutter)));
     padding: 24px; display: flex; flex-direction: column; gap: 16px;
+    /* On a screen shorter than the card (a phone held sideways) the card scrolls instead of losing its title. */
+    max-height: calc(100% - 2 * var(--gutter) - var(--safe-top) - var(--safe-bottom)); overflow-y: auto;
   }
   #start .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+  .segmented { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .segmented .label { margin-right: 4px; }
+  .segmented .chip { min-height: 36px; padding: 0 14px; }
+  .segmented .chip[aria-pressed="true"] { background: rgba(200, 169, 122, 0.18); border-color: var(--amber); color: var(--amber); }
+  .segmented .chip:disabled { opacity: 0.45; cursor: default; }
   #start .actions .btn { flex: 1 1 170px; }
 
   .switch-row { display: flex; align-items: center; gap: 12px; cursor: pointer; font-size: 14px; }
-  .switch-row small { display: block; color: var(--text-dim); font-size: 12px; }
+  .switch-row small { display: block; color: var(--text-muted); font-size: 12px; }
   .switch-row input { position: absolute; opacity: 0; width: 1px; height: 1px; }
   .switch {
     flex: none; width: 42px; height: 24px; border-radius: 999px; background: var(--surface-raised);
@@ -190,7 +197,7 @@
   .field { display: flex; flex-direction: column; gap: 8px; }
   .field-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
   .field-head output { color: var(--text-muted); }
-  .field small { color: var(--text-dim); font-size: 12px; }
+  .field small { color: var(--text-muted); font-size: 12px; }
   input[type="range"] { width: 100%; accent-color: var(--amber); height: 24px; margin: 0; }
   select {
     width: 100%; min-height: 40px; padding: 0 12px; border-radius: var(--radius-small);
@@ -229,14 +236,26 @@
     #topbar { left: calc(var(--gutter) + var(--safe-left)); right: calc(var(--gutter) + var(--safe-right)); }
     #track-title { flex-basis: 100%; order: -1; max-width: none; }
   }
+  @media (max-height: 480px) {
+    /* Short screens: a popover may cover the transport bar rather than shrink to a slit. */
+    .popover {
+      bottom: calc(var(--gutter) + var(--safe-bottom));
+      max-height: calc(100% - 2 * var(--gutter) - var(--safe-top) - var(--safe-bottom));
+    }
+    #toast { top: calc(8px + var(--safe-top)); }
+  }
+  @media (max-height: 480px) and (min-width: 641px) {
+    #track-title { flex: 1 1 6ch; }
+  }
   @media (prefers-reduced-motion: reduce) {
     .chrome, .btn, .switch, .switch::after, #loading-bar { transition: none; }
-    #look-hint { animation-duration: 0.01s; }
+    #look-hint { animation: none; }
   }
 </style>
 </head>
 <body>
-  <canvas id="stage" aria-label="Salle de lumière en trois dimensions"></canvas>
+  <canvas id="stage-dome" class="stage" aria-label="Le Dôme : salle de lumière en trois dimensions" hidden></canvas>
+  <canvas id="stage" class="stage" aria-label="Le Tunnel : salle de lumière en trois dimensions" hidden></canvas>
 
   <header id="topbar" class="chrome">
     <span class="wordmark">Voir la musique</span>
@@ -246,6 +265,7 @@
   <section id="start" class="card" aria-labelledby="start-title">
     <h1 id="start-title">Voir la musique</h1>
     <p class="lede">Choisis un morceau. La salle l'écoute en entier, puis le joue en lumière, calée sur son tempo et sa structure.</p>
+    <div id="start-venue" class="segmented" role="group" aria-label="Salle" hidden><span class="label" aria-hidden="true">Salle</span></div>
     <div class="actions">
       <button id="btn-demo" class="btn btn-accent" type="button">Lancer la démo</button>
       <button id="btn-file" class="btn btn-primary" type="button">Choisir un morceau</button>
@@ -261,10 +281,10 @@
     </label>
   </section>
 
-  <section id="loading" class="card" role="status" aria-live="polite" hidden>
-    <p id="loading-label" class="label">Analyse du morceau</p>
+  <section id="loading" class="card" hidden>
+    <p id="loading-label" class="label" role="status">Analyse du morceau</p>
     <div class="progress" aria-hidden="true"><div id="loading-bar"></div></div>
-    <p id="loading-eta" class="mono"></p>
+    <p id="loading-eta" class="mono" aria-hidden="true"></p>
   </section>
 
   <footer id="transport" class="chrome" hidden>
@@ -277,10 +297,10 @@
       </button>
       <span id="time" class="mono">0:00 / 0:00</span>
       <span id="track-title"></span>
-      <button id="chip-bpm" class="chip" type="button" aria-haspopup="dialog" aria-controls="tempo">– BPM</button>
+      <button id="chip-bpm" class="chip" type="button" aria-haspopup="dialog" aria-controls="tempo" aria-expanded="false">– BPM</button>
       <span id="chip-section" class="chip" data-type="intro">Intro</span>
       <span class="spacer"></span>
-      <button id="btn-settings" class="icon-btn" type="button" aria-label="Réglages" aria-haspopup="dialog" aria-controls="settings">
+      <button id="btn-settings" class="icon-btn" type="button" aria-label="Réglages" aria-haspopup="dialog" aria-controls="settings" aria-expanded="false">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h7.2a2.5 2.5 0 0 1 4.6 0H17v1.6h-2.2a2.5 2.5 0 0 1-4.6 0H3zm9.5 2a1 1 0 1 0 0-2 1 1 0 0 0 0 2zM3 13.4h2.2a2.5 2.5 0 0 1 4.6 0H17V15H9.8a2.5 2.5 0 0 1-4.6 0H3zm4.5 1.8a1 1 0 1 0 0-2 1 1 0 0 0 0 2z"/></svg>
       </button>
       <button id="btn-fullscreen" class="icon-btn" type="button" aria-label="Plein écran">
@@ -291,6 +311,10 @@
   </footer>
 
   <aside id="settings" class="card popover" role="dialog" aria-label="Réglages" hidden>
+    <div class="field" id="field-venue" hidden>
+      <label class="label" for="set-venue">Salle</label>
+      <select id="set-venue"></select>
+    </div>
     <div class="field">
       <div class="field-head"><label class="label" for="set-intensity">Intensité</label><output id="out-intensity" class="mono" for="set-intensity">85 %</output></div>
       <input id="set-intensity" type="range" min="10" max="100" step="1" value="85">
@@ -342,7 +366,7 @@
   <p id="look-hint" hidden>Glisse pour regarder autour de toi</p>
   <div id="toast" role="alert" hidden></div>
   <div id="drop-veil" hidden>Dépose le morceau ici</div>
-  <div id="fatal" hidden><div><h1>La salle ne peut pas s'allumer</h1><p id="fatal-text"></p></div></div>
+  <div id="fatal" role="alert" hidden><div><h1>La salle ne peut pas s'allumer</h1><p id="fatal-text"></p></div></div>
 
   <script src="src/core.js"></script>
   <script src="src/dsp.js"></script>
@@ -350,6 +374,7 @@
   <script src="src/live.js"></script>
   <script src="src/demo-track.js"></script>
   <script src="src/director-interim.js"></script>
+  <script src="src/dome-core.js"></script>
   <script src="src/shaders.js"></script>
   <script src="src/renderer.js"></script>
   <script src="src/app.js"></script>

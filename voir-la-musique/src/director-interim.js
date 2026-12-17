@@ -194,7 +194,8 @@
         st.waveHead = (st.waveHead + 1) % waveAge.length;
       }
       for (let w = 0; w < waveAge.length; w++) waveAge[w] += dt;
-      if (dropHit && allowFlash(safe)) st.hit = 1;
+      // "Reduced motion" promises no flash at all: the drop then arrives without its burst.
+      if (dropHit && !opts.reducedMotion && allowFlash(safe)) st.hit = 1;
 
       // ── How much of the rig this passage deserves ──
       const energy = playing ? 0.55 + 0.45 * music.sectionEnergy : 0.5;
