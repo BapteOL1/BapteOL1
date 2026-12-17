@@ -39,7 +39,20 @@
   const FLUX_DELAY = 0.008;
 
   const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
-  const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
+  /**
+   * Hands the thread back between two slices of work. A message, not a timer: browsers hold the timers of
+   * a hidden tab back to one a second, which would stretch an analysis of seconds into minutes.
+   */
+  const pause = () =>
+    new Promise((resolve) => {
+      if (typeof MessageChannel !== 'function') return setTimeout(resolve, 0);
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        resolve();
+      };
+      channel.port2.postMessage(0);
+    });
   const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
   /** p-th percentile of one column of a row-major table, on at most ~4000 evenly spaced rows. */
@@ -54,7 +67,8 @@
   // ── 1. listen ────────────────────────────────────────────────────────────────────────────────
 
   async function listen(mono, sampleRate, report) {
-    const n = sampleRate > 60000 ? 4096 : 2048;
+    // A window of about 46 ms whatever the sample rate (2048 samples at 44.1 kHz, 8192 at 192 kHz).
+    const n = Math.max(256, 1 << Math.round(Math.log2(sampleRate * 0.046)));
     const hop = Math.max(1, Math.round(sampleRate * HOP_SECONDS));
     const count = Math.floor(mono.length / hop) + 1;
     const half = n >> 1;
@@ -110,7 +124,9 @@
       ref[b] = columnPercentile(spec, BINS, b, count, 0.95);
       if (ref[b] > top) top = ref[b];
     }
-    for (let b = 0; b < BINS; b++) ref[b] = Math.max(ref[b], top * 1e-7, 1e-20);
+    // No band is measured against less than a thousandth of the loudest one: in a band the music leaves
+    // empty, the noise floor would otherwise be read as hits.
+    for (let b = 0; b < BINS; b++) ref[b] = Math.max(ref[b], top * 1e-3, 1e-20);
     const log = new Float32Array(count * BINS);
     for (let i = 0; i < count; i++) {
       for (let b = 0; b < BINS; b++) log[i * BINS + b] = Math.log(1 + (100 * spec[i * BINS + b]) / ref[b]);
@@ -144,7 +160,8 @@
     if (!(top > 0)) return { times: new Float64Array(0), values: new Float32Array(0) };
     const prefix = new Float64Array(count + 1);
     for (let i = 0; i < count; i++) prefix[i + 1] = prefix[i] + flux[i];
-    const floor = top * floorRatio;
+    // An absolute floor as well: a track without drums has no peak worth keeping, whatever its "top" is.
+    const floor = Math.max(top * floorRatio, 1);
     for (let i = 1; i < count - 1; i++) {
       const v = flux[i];
       if (v < floor) continue;
@@ -370,8 +387,51 @@
     }
     const chance = Math.min(0.9, 0.06 / halfBeat);
     const sharp = total > 0 ? clamp01((on / total - chance) / (1 - chance)) : 0;
+    // A slow drift: a stretch of the track still has a sharp pulse at this tempo, but away from the grid.
+    // A stretch without any pulse (a free intro, speech) says nothing about the grid and is left out.
+    let steady = 1;
+    for (let q = 0; q < 4; q++) {
+      let c = 0;
+      let s = 0;
+      let w = 0;
+      for (let j = 0; j < times.length; j++) {
+        if (Math.min(3, Math.floor((times[j] / duration) * 4)) !== q) continue;
+        const angle = (2 * Math.PI * (times[j] - phase)) / halfBeat;
+        c += weights[j] * Math.cos(angle);
+        s += weights[j] * Math.sin(angle);
+        w += weights[j];
+      }
+      if (!(w > 0.1 * total) || Math.sqrt(c * c + s * s) < 0.3 * w) continue;
+      const away = (Math.abs(Math.atan2(s, c)) / (2 * Math.PI)) * halfBeat;
+      steady = Math.min(steady, clamp01(2 - away / 0.04));
+    }
     const coverage = clamp01(onGrid / (0.3 * expected));
-    return { period, phase, confidence: clamp01(sharp * 1.15) * (0.4 + 0.6 * coverage) };
+    return { period, phase, confidence: clamp01(sharp * 1.15) * (0.4 + 0.6 * coverage) * steady };
+  }
+
+  /**
+   * A syncopated kick can pull the grid half a beat off. Snares and claps fall on beats, not between them:
+   * when nearly all of them sit half-way between the beats of the grid, the grid moves by half a beat.
+   */
+  function backbeat(grid, snares, duration) {
+    if (!(grid.period > 0)) return grid;
+    let on = 0;
+    let off = 0;
+    let count = 0;
+    for (let i = 0; i < snares.times.length; i++) {
+      const x = (snares.times[i] - grid.phase) / grid.period;
+      const f = x - Math.floor(x);
+      if (f < 0.1 || f > 0.9) on += snares.values[i];
+      else if (f > 0.4 && f < 0.6) {
+        off += snares.values[i];
+        count++;
+      }
+    }
+    if (off > 4 * on && count >= Math.max(8, (0.1 * duration) / grid.period)) {
+      const phase = grid.phase + grid.period / 2;
+      grid.phase = phase - Math.floor(phase / grid.period) * grid.period;
+    }
+    return grid;
   }
 
   // ── 4 and 5. downbeat and sections ───────────────────────────────────────────────────────────
@@ -471,6 +531,24 @@
       cuts.push(b);
     }
 
+    // The novelty curve looks four bars each way and can peak a few bars off a short passage (a two-bar
+    // break before a drop). Each cut moves to the sharpest bar-to-bar change within three bars, when that
+    // one is clearly sharper.
+    for (let i = 1; i < cuts.length; i++) {
+      const own = change(bars, cuts[i], 1, before, after);
+      const lo = Math.max(cuts[i - 1] + 1, cuts[i] - 3);
+      const hi = Math.min(i + 1 < cuts.length ? cuts[i + 1] - 1 : nBars - 2, cuts[i] + 3);
+      let best = own;
+      let at = cuts[i];
+      for (let b = lo; b <= hi; b++) {
+        const c = change(bars, b, 1, before, after);
+        if (c > best) {
+          best = c;
+          at = b;
+        }
+      }
+      if (best > 2 * own && best >= 0.6) cuts[i] = at;
+    }
     const row = new Float32Array(DIMS);
     const stats = (from, to) => {
       meanRows(bars, from, to - from, row);
@@ -492,11 +570,24 @@
     const hasKick = kicked >= 0.15 * nb;
     let loudest = 1e-6;
     for (const s of list) if (s.e > loudest) loudest = s.e;
-    for (const s of list) s.full = hasKick ? s.kick >= 0.5 : s.e >= 0.6 * loudest;
+    // "With drums" is measured against the busiest passage: a half-time track has a kick on two beats in
+    // four at its fullest, and that still counts.
+    let densest = 0;
+    for (const s of list) if (s.bars >= 2 && s.kick > densest) densest = s.kick;
+    const kickFloor = 0.5 * Math.min(1, densest || 1);
+    for (const s of list) s.full = hasKick ? s.kick >= kickFloor : s.e >= 0.6 * loudest;
     let peakLevel = 0;
     for (const s of list) if (s.full && s.e > peakLevel) peakLevel = s.e;
     if (!(peakLevel > 0)) peakLevel = loudest;
-    for (const s of list) s.peak = s.full && s.e >= 0.85 * peakLevel;
+    // The drums coming back after a passage without them are a peak even when mixed a little quieter than
+    // the loudest passage of the track.
+    let drums = false;
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      const back = drums && !list[i - 1].full && list[i - 1].bars >= 2;
+      s.peak = s.full && s.e >= (back ? 0.7 : 0.85) * peakLevel;
+      if (s.full) drums = true;
+    }
 
     // A long quiet stretch that ends on a peak: its last four bars are the build-up when they rise.
     const split = [];
@@ -538,7 +629,9 @@
       for (let j = 0; j < i; j++) if (list[j].full) firstFull = false;
       let laterDrop = false;
       for (let j = i + 1; j < list.length; j++) if (list[j].peak && !list[j - 1].full) laterDrop = true;
-      if (!prev || (firstFull && laterDrop)) s.type = SECTION.GROOVE;
+      // …unless a real build-up leads into it: then it is the first drop of several.
+      const risen = prev && prev.type === SECTION.BUILD && prev.rise > 0.2;
+      if (!prev || (firstFull && laterDrop && !risen)) s.type = SECTION.GROOVE;
       else if (prev.type === SECTION.BUILD || prev.type === SECTION.BREAK || prev.type === SECTION.DROP) s.type = SECTION.DROP;
       else s.type = s.e - prev.e >= 0.12 * peakLevel ? SECTION.DROP : SECTION.GROOVE;
     }
@@ -646,6 +739,8 @@
     const duration = audio.length / sampleRate;
     onProgress(0, 'Écoute du morceau');
     const mono = dsp.mixToMono(audio);
+    // One NaN or infinite sample (a damaged file) would poison every sum it enters.
+    for (let i = 0; i < mono.length; i++) if (!(mono[i] - mono[i] === 0)) mono[i] = 0;
     const frames = await listen(mono, sampleRate, (f) => onProgress(0.02 + 0.78 * f, 'Écoute du morceau'));
 
     onProgress(0.82, 'Recherche du tempo');
@@ -655,11 +750,12 @@
     const snarePeaks = pickPeaks(flux.mid, frames.count, frames.rate, 0.3);
     const hatPeaks = pickPeaks(flux.high, frames.count, frames.rate, 0.25);
     const allPeaks = pickPeaks(flux.all, frames.count, frames.rate, 0.15);
-    const grid = fitGrid(coarsePeriod(flux.all, frames.count, frames.rate), kickPeaks, allPeaks, duration);
+    const snares = keepSnares(snarePeaks, frames);
+    const grid = backbeat(fitGrid(coarsePeriod(flux.all, frames.count, frames.rate), kickPeaks, allPeaks, duration), snares, duration);
     const beats = beatTimes(grid.period, grid.phase, duration);
     const onsets = {
       kick: toOnsets(keepKicks(kickPeaks, flux.mid, frames, grid, duration)),
-      snare: toOnsets(keepSnares(snarePeaks, frames)),
+      snare: toOnsets(snares),
       hat: toOnsets(hatPeaks),
     };
     const playback = buildPlayback(frames, flux.ref);

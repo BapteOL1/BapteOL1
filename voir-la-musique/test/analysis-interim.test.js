@@ -70,6 +70,22 @@ function assertContract(a) {
   }
 }
 
+/** One section of a synthetic track. */
+const part = (type, bars, voices) => Object.assign({ type, bars }, voices || {});
+
+/** Every true drop is found on its bar line, and no drop is reported anywhere else. */
+function assertDrops(a, truth, label) {
+  const bar = 240 / truth.bpm;
+  const found = a.sections.filter((s) => s.type === LS.SECTION.DROP).map((s) => s.start);
+  const real = truth.sections.filter((s) => s.type === 'drop').map((s) => s.start);
+  for (const t of real) {
+    const bars = nearest(found, t) / bar;
+    assert.ok(bars < 0.1, `${label}: the drop at ${t.toFixed(1)} s is ${bars.toFixed(1)} bars from the nearest one found`);
+  }
+  const stray = found.filter((t) => nearest(real, t) > bar);
+  assert.equal(stray.length, 0, `${label}: a drop reported at ${stray.map((t) => t.toFixed(1)).join(', ')} s, where there is none`);
+}
+
 test('house track: tempo, beats, downbeat, sections', async () => {
   const { a, truth } = await analyse(synth.house({ bpm: 122 }));
   assertContract(a);
@@ -115,6 +131,115 @@ test('a drifting tempo is reported with low confidence', async () => {
   const { a } = await analyse(synth.house({ bpm: 120, bpmEnd: 126, seed: 31 }));
   assertContract(a);
   assert.ok(a.beatConfidence < 0.5, `confidence ${a.beatConfidence.toFixed(2)}`);
+  // A slow drift too: one BPM over the track still leaves most of the grid far from the beats.
+  const slow = await analyse(synth.house({ bpm: 122, bpmEnd: 123, seed: 61 }));
+  assertContract(slow.a);
+  assert.ok(slow.a.beatConfidence < 0.4, `122 → 123: confidence ${slow.a.beatConfidence.toFixed(2)}`);
+});
+
+test('syncopated kicks do not pull the grid off the beat', async () => {
+  const cases = [
+    ['kick on 1 and after 3', synth.house({ bpm: 130, seed: 8, kickPattern: [0, 10] })],
+    ['tresillo', synth.house({ bpm: 124, seed: 7, kickPattern: [0, 3, 6, 10, 12] })],
+    ['kick between the beats', synth.house({ bpm: 122, seed: 9, kickPattern: [2, 6, 10, 14] })],
+    ['one kick a bar', synth.house({ bpm: 122, seed: 5, kickPattern: [0] })],
+  ];
+  for (const [label, spec] of cases) {
+    const { a, truth } = await analyse(spec);
+    assertContract(a);
+    assertGrid(a, truth, label);
+  }
+});
+
+test('the drop is found whatever leads into it', async () => {
+  const cases = [
+    // A kick on two beats in four is still "with drums".
+    ['half-time kick', synth.house({ bpm: 122, seed: 2, kickPattern: [0, 8] })],
+    ['a break of two bars', synth.house({ bpm: 124, seed: 70, sections: [part('intro', 8), part('groove', 16), part('break', 2), part('drop', 16), part('outro', 8)] })],
+    ['a break of one bar', synth.house({ bpm: 124, seed: 71, sections: [part('intro', 8), part('groove', 16), part('break', 1), part('drop', 16), part('outro', 8)] })],
+    ['a drop mixed quieter than the groove', synth.house({ bpm: 124, seed: 84, sections: [part('intro', 8), part('groove', 16), part('break', 8), part('build', 8), part('drop', 16, { gain: 0.8 }), part('outro', 8)] })],
+    ['two drops and no groove', synth.house({ bpm: 126, seed: 75, sections: [part('intro', 8), part('build', 8), part('drop', 16), part('break', 8), part('build', 8), part('drop', 16), part('outro', 8)] })],
+    [
+      'three drops',
+      synth.house({
+        bpm: 128,
+        seed: 76,
+        sections: [part('intro', 16), part('build', 8), part('drop', 16), part('break', 16), part('build', 8), part('drop', 16), part('break', 8), part('build', 4), part('drop', 16), part('outro', 16)],
+      }),
+    ],
+  ];
+  for (const [label, spec] of cases) {
+    const { a, truth } = await analyse(spec);
+    assertContract(a);
+    assertDrops(a, truth, label);
+  }
+});
+
+test('music without drums: no rain of hits out of the noise floor', async () => {
+  const pads = await analyse(synth.house({ bpm: 120, seed: 92, sections: [part('break', 48)] }));
+  assertContract(pads.a);
+  // 96 seconds of pads: a low note may pass for a kick now and then, not ten times a second.
+  assert.ok(pads.a.onsets.kick.times.length < 100, `${pads.a.onsets.kick.times.length} kicks in pads without drums`);
+  assert.equal(pads.a.onsets.hat.times.length, 0, 'hats in pads without drums');
+  const voices = { kick: false, clap: false, bass: false };
+  const hats = await analyse(
+    synth.house({ bpm: 122, seed: 90, sections: [part('intro', 8), part('groove', 16, voices), part('break', 8), part('groove', 16, voices), part('outro', 8, { kick: false })] })
+  );
+  assertContract(hats.a);
+  assert.ok(hats.a.onsets.kick.times.length < 100, `${hats.a.onsets.kick.times.length} kicks in a track that has none`);
+  assert.ok(hats.a.onsets.hat.times.length > 0.5 * hats.truth.onsets.hat.length, 'the hats of that track are still heard');
+});
+
+test('192 kHz: the same analysis as at 44.1 kHz', async () => {
+  const sections = [part('intro', 4), part('groove', 8), part('break', 4), part('build', 4), part('drop', 8), part('outro', 4)];
+  const { a, truth } = await analyse(synth.house({ bpm: 122, seed: 31, sampleRate: 192000, sections }));
+  assertContract(a);
+  assertGrid(a, truth, '192 kHz');
+  assertDrops(a, truth, '192 kHz');
+  const kicks = a.onsets.kick.times.length;
+  assert.ok(kicks > 0.85 * truth.onsets.kick.length && kicks < 1.15 * truth.onsets.kick.length, `${kicks} kicks for ${truth.onsets.kick.length}`);
+});
+
+test('one damaged sample does not poison the analysis', async () => {
+  const clean = await analyse(synth.house({ bpm: 122 }));
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    const { audio } = synth.render(synth.house({ bpm: 122 }));
+    audio.getChannelData(0)[Math.round(60.3 * audio.sampleRate)] = bad;
+    const a = await analysis.analyze(audio, {});
+    assertContract(a);
+    assert.ok(Math.abs(a.bpm - clean.a.bpm) < 1e-6, `${bad}: the tempo is unchanged`);
+    assert.deepEqual(
+      a.sections.map((s) => [s.type, s.start]),
+      clean.a.sections.map((s) => [s.type, s.start]),
+      `${bad}: the sections are unchanged`
+    );
+    for (const s of a.sections) assert.ok(!Number.isNaN(s.energy), `${bad}: a section without an energy`);
+    for (const v of a.overview) assert.ok(!Number.isNaN(v), `${bad}: a hole in the overview`);
+    const sampler = analysis.createSampler(a);
+    const music = LS.createMusicState();
+    for (let t = 55; t < 66; t += 1 / 60) {
+      sampler.sample(t, music);
+      for (const key of Object.keys(music)) if (typeof music[key] === 'number') assert.ok(!Number.isNaN(music[key]), `${bad}: ${key} is NaN at ${t.toFixed(2)} s`);
+    }
+  }
+});
+
+test('the analysis does not wait on timers, which a hidden tab holds back', async () => {
+  const { audio } = synth.render(synth.house({ bpm: 122 }));
+  const real = globalThis.setTimeout;
+  let timers = 0;
+  let pauses = 0;
+  globalThis.setTimeout = function (...args) {
+    if (String(new Error().stack).includes('analysis-interim')) timers++;
+    return real.apply(this, args);
+  };
+  try {
+    await analysis.analyze(audio, { onProgress: () => pauses++ });
+  } finally {
+    globalThis.setTimeout = real;
+  }
+  assert.ok(pauses > 5, 'the analysis reports its progress along the way');
+  assert.equal(timers, 0, 'timers set by the analyser');
 });
 
 test('silence and very short audio do not break the analyser', async () => {
