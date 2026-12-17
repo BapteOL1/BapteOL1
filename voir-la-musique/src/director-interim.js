@@ -233,9 +233,10 @@
           cyc = fract(st.time / 24);
           break;
         default: // intro, outro
-          level = 0.26;
-          formation = FAN;
-          spread = 0.05;
+          level = 0.42;
+          formation = SKY;
+          spread = 0.06;
+          cyc = fract(cyc * 0.5);
       }
       level *= energy;
       st.level += (level - st.level) * (1 - Math.exp(-dt * (type === S.DROP ? 30 : 3)));
@@ -279,7 +280,7 @@
         else if (type === S.DROP || type === S.BUILD) on = 1;
         else if (type === S.GROOVE) on = f.row % 2 === 0 ? 1 : 0;
         else if (type === S.BREAK || type === 'idle') on = f.row % 2 === 1 ? 1 : 0;
-        else on = f.row === 2 ? 1 : 0;
+        else on = f.row === 1 || f.row === 3 ? 1 : 0;
         if (on <= 0) continue;
         let amount = L * on * (type === S.BREAK || type === 'idle' ? 0.9 : beatPulse) * (type === S.DROP ? 1.25 : 1.1);
         if (type === S.BUILD && !safe && hasGrid) {
