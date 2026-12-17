@@ -168,7 +168,36 @@
 
   const look = { yaw: 0, pitch: 0.02, targetYaw: 0, targetPitch: 0.02, zoom: 1, fitFov: LS.CAMERA.fovY, dragging: false, x: 0, y: 0, drift: 0 };
 
+  // The music carries the viewer through the hall: forward while it plays, back as tension builds,
+  // and a fast push through a portal when the drop lands. It stays behind the nearest row of moving
+  // heads, whose crossing beams would otherwise fill the lens.
+  const travel = { z: LS.CAMERA.z, x: 0 };
+
+  function updateTravel(dt) {
+    let z = LS.CAMERA.z;
+    let x = 0;
+    let rate = 0.7;
+    if (!settings.reducedMotion && music.playing) {
+      const type = music.sectionType;
+      const p = music.sectionProgress;
+      if (music.live) z = LS.CAMERA.z - 2.5 * music.energy;
+      else if (type === LS.SECTION.DROP) {
+        z = 3 - 0.8 * p;
+        rate = music.barInSection < 1 ? 3 : 0.8;
+      } else if (type === LS.SECTION.GROOVE) z = 4.6 - 0.8 * p;
+      else if (type === LS.SECTION.BUILD) z = 5.4 + 1.2 * music.build;
+      else if (type === LS.SECTION.BREAK) z = 5.4;
+      // A slow side-to-side over eight bars, as if walking with the music.
+      if (music.bpm > 0 && music.beatConfidence > 0.3) x = 0.4 * Math.sin((LS.math.TAU * (music.bar + music.barPhase)) / 8);
+    }
+    travel.z = damp(travel.z, z, rate, dt);
+    travel.x = damp(travel.x, x, 1.5, dt);
+    view.z = travel.z;
+    view.x = LS.CAMERA.x + travel.x;
+  }
+
   function updateView(dt) {
+    updateTravel(dt);
     look.yaw = damp(look.yaw, look.targetYaw, 12, dt);
     look.pitch = damp(look.pitch, look.targetPitch, 12, dt);
     let sway = 0;
@@ -1179,6 +1208,8 @@
     view.yaw = 0;
     view.pitch = 0.02;
     view.fovY = look.fitFov;
+    travel.z = LS.CAMERA.z;
+    travel.x = 0;
     if (mode === 'track' && track) {
       track.sampler.reset();
       for (let s = 0; s < t; s += step) {
@@ -1186,6 +1217,7 @@
         music.playing = true;
         music.live = false;
         director.update(music, step, rig, showOpts);
+        updateTravel(step);
       }
       track.sampler.sample(t, music);
       music.playing = true;
@@ -1196,6 +1228,7 @@
       for (let s = 0; s < t; s += step) director.update(music, step, rig, showOpts);
     }
     director.update(music, step, rig, showOpts);
+    updateTravel(step);
     renderer.render(rig, view, t);
     updateHud(performance.now());
   }
