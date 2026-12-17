@@ -1,7 +1,8 @@
 /*
  * End-to-end checks of the page in headless Chromium: the start card, the demo from click to
  * playback, the analysis of the demo against its own ground truth, the transport, the settings,
- * a file through the file input, a broken file, a phone layout and a few rendered frames.
+ * a file through the file input, a broken file, a phone layout, the choice of room and a few
+ * rendered frames in each room.
  * Skipped when Playwright is not installed. VLM_PAGE overrides the page URL.
  */
 'use strict';
@@ -200,13 +201,56 @@ test('the page, end to end', { skip, timeout: 600000 }, async (t) => {
     await context.close();
   });
 
-  await t.test('rendered frames: the hall is lit at rest, and a drop outshines a break', async () => {
+  await t.test('two rooms: the choice is offered, switches the picture and is remembered', async (t2) => {
+    const rooms = await browser.newPage({ viewport: { width: 800, height: 450 } });
+    const roomErrors = lib.collectErrors(rooms);
+    await rooms.goto(PAGE);
+    await rooms.waitForFunction(() => window.__ls && window.__ls.mode === 'idle');
+    const venues = await rooms.evaluate(() => window.__ls.venues);
+    if (venues.length < 2) {
+      assert.equal(await rooms.isVisible('#start-venue'), false, 'no choice is shown when there is a single room');
+      await rooms.close();
+      return t2.skip('this build has a single room');
+    }
+    assert.equal(await rooms.isVisible('#start-venue'), true);
+    const shown = () =>
+      rooms.evaluate(() => ({
+        venue: window.__ls.venue,
+        canvases: Array.from(document.querySelectorAll('canvas.stage')).filter((c) => !c.hidden).map((c) => c.id),
+        active: window.__ls.canvas.id,
+        pressed: Array.from(document.querySelectorAll('#start-venue [aria-pressed="true"]')).map((b) => b.dataset.venue),
+      }));
+    const first = await shown();
+    assert.deepEqual(first.canvases, [first.active], 'one canvas on screen: that of the room');
+    assert.deepEqual(first.pressed, [first.venue]);
+    const other = venues.find((v) => v !== first.venue);
+    await rooms.click(`#start-venue [data-venue="${other}"]`);
+    await sleep(600);
+    const second = await shown();
+    assert.equal(second.venue, other);
+    assert.deepEqual(second.canvases, [second.active]);
+    assert.notEqual(second.active, first.active, 'the other room has its own canvas');
+    assert.deepEqual(second.pressed, [other]);
+    await rooms.reload();
+    await rooms.waitForFunction(() => window.__ls && window.__ls.mode === 'idle');
+    assert.equal(await rooms.evaluate(() => window.__ls.venue), other, 'the room chosen is the one that opens next time');
+    await rooms.evaluate(() => localStorage.clear());
+    assert.deepEqual(roomErrors, []);
+    await rooms.close();
+  });
+
+  await t.test('rendered frames, in every room: lit at rest, a drop outshines a quiet passage, reduced motion has no flash', async () => {
     const still = await browser.newPage({ viewport: { width: 480, height: 270 } });
     const stillErrors = lib.collectErrors(still);
     await still.goto(PAGE + (PAGE.includes('?') ? '&' : '?') + 'test=1');
     await still.waitForFunction(() => window.__ls && window.__ls.mode === 'idle');
-    const idle = await frameLuminance(still, 6);
-    assert.ok(idle > 1.5 && idle < 120, `the idle hall is visible and not blown out (mean luminance ${idle.toFixed(1)})`);
+    const venues = await still.evaluate(() => window.__ls.venues);
+    const idle = {};
+    for (const venue of venues) {
+      await still.evaluate((v) => window.__ls.setVenue(v), venue);
+      idle[venue] = await frameLuminance(still, 6);
+      assert.ok(idle[venue] > 1.5 && idle[venue] < 120, `${venue}: the idle room is visible and not blown out (mean luminance ${idle[venue].toFixed(1)})`);
+    }
 
     await still.evaluate(() => window.__ls.loadDemo());
     await still.waitForFunction(() => window.__ls.mode === 'track', null, { timeout: 120000 });
@@ -221,11 +265,7 @@ test('the page, end to end', { skip, timeout: 600000 }, async (t) => {
       for (let i = 0; i < n; i++) sum += await frameLuminance(still, s.start + ((s.end - s.start) * (i + 1.5)) / (n + 2));
       return sum / n;
     };
-    const dropLum = await mean(drop);
-    const quietLum = await mean(quiet);
-    assert.ok(dropLum > quietLum * 1.3, `drop ${dropLum.toFixed(1)} vs ${quiet.type} ${quietLum.toFixed(1)}`);
-
-    // "Mouvement réduit" promises no flash: the instant of the drop must not fire the room flash.
+    // The light the room throws at the instant of the drop: the room flash and the blinders.
     const burst = (reduced) =>
       still.evaluate(
         ([time, on]) => {
@@ -238,10 +278,21 @@ test('the page, end to end', { skip, timeout: 600000 }, async (t) => {
         },
         [drop.start + 0.03, reduced]
       );
-    const calm = await burst(true);
-    assert.ok(calm.flash < 0.02, `no room flash at the drop with reduced motion (${calm.flash})`);
-    const full = await burst(false);
-    assert.ok(full.flash > 0.2 || full.blinder > 0.5, `the drop still hits when nothing is reduced (flash ${full.flash}, blinders ${full.blinder})`);
+    for (const venue of venues) {
+      await still.evaluate((v) => window.__ls.setVenue(v), venue);
+      const dropLum = await mean(drop);
+      const quietLum = await mean(quiet);
+      assert.ok(dropLum > quietLum * 1.3, `${venue}: drop ${dropLum.toFixed(1)} vs ${quiet.type} ${quietLum.toFixed(1)}`);
+      // "Mouvement réduit" promises no flash: the instant of the drop fires neither the room flash
+      // nor the blinders, and the picture is no brighter then than once the drop has settled.
+      const calm = await burst(true);
+      assert.ok(calm.flash < 0.02 && calm.blinder < 0.02, `${venue}: no flash at the drop with reduced motion (flash ${calm.flash}, blinders ${calm.blinder})`);
+      const calmHit = await frameLuminance(still, drop.start + 0.05);
+      const calmSettled = await frameLuminance(still, drop.start + 1.5);
+      assert.ok(calmHit < calmSettled * 1.15 + 1, `${venue}: no burst of light at the drop with reduced motion (${calmHit.toFixed(1)} at the drop, ${calmSettled.toFixed(1)} once settled)`);
+      const full = await burst(false);
+      assert.ok(full.flash > 0.2 || full.blinder > 0.5, `${venue}: the drop still hits when nothing is reduced (flash ${full.flash}, blinders ${full.blinder})`);
+    }
     assert.deepEqual(stillErrors, []);
     await still.close();
   });

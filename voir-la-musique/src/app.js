@@ -212,6 +212,34 @@
     return showOpts;
   }
 
+  // "Mouvement réduit" promises slow lights, no flash and a still camera. The page keeps that
+  // promise itself, whatever the director of the room wrote: the channels that only exist to hit
+  // (the room flash, the blinders, the burst of the screen) stay dark, the camera stays put, and
+  // the screen of the Dôme cannot jump to bright: it fades in.
+  const CALM_GAIN_RISE = 1.6; // screen gain per second
+  const calm = { state: null, gain: 0 };
+
+  /** One step of the show: the director of the room writes its state, then the promise above is kept. */
+  function direct(dt) {
+    director.update(music, dt, rig, showOpts);
+    if (!showOpts.reducedMotion) {
+      calm.state = null;
+      return;
+    }
+    if (rig.flash) rig.flash.fill(0);
+    if (rig.blinder) rig.blinder.fill(0);
+    if (typeof rig.hit === 'number') rig.hit = 0;
+    if (typeof rig.camShake === 'number') rig.camShake = 0;
+    if (typeof rig.camFov === 'number') rig.camFov = 1;
+    if (typeof rig.screenGain === 'number') {
+      // The first calm frame starts from what is on screen: no dip, no jump.
+      if (calm.state !== rig) calm.gain = rig.screenGain;
+      calm.gain = Math.min(rig.screenGain, calm.gain + CALM_GAIN_RISE * dt);
+      rig.screenGain = calm.gain;
+    }
+    calm.state = rig;
+  }
+
   // ── Resolution: follow the window, and trade pixels for frame rate when the GPU struggles ──
 
   const MIN_SCALE = 0.4;
@@ -962,7 +990,8 @@
     if (!(dt > 0)) dt = 1 / 60;
     if (dt > 0.1) dt = 0.1;
     stepMusic();
-    director.update(music, dt, rig, syncShowOpts());
+    syncShowOpts();
+    direct(dt);
     updateView(dt);
     renderer.render(rig, view, now);
     adaptResolution(dt, now);
@@ -1449,6 +1478,7 @@
     syncShowOpts();
     // A fresh director: reset() may keep clocks and phases, and a still must not depend on the past.
     venue.director = director = venue.directors().create({ seed: 1 });
+    calm.state = null;
     view.yaw = 0;
     view.pitch = restPitch();
     view.fovY = look.fitFov;
@@ -1460,7 +1490,7 @@
         track.sampler.sample(s, music);
         music.playing = true;
         music.live = false;
-        director.update(music, step, rig, showOpts);
+        direct(step);
         updateTravel(step);
       }
       track.sampler.sample(t, music);
@@ -1469,9 +1499,9 @@
     } else {
       music.playing = false;
       music.live = false;
-      for (let s = 0; s < t; s += step) director.update(music, step, rig, showOpts);
+      for (let s = 0; s < t; s += step) direct(step);
     }
-    director.update(music, step, rig, showOpts);
+    direct(step);
     updateTravel(step);
     renderer.render(rig, view, t);
     updateHud(performance.now());

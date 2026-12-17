@@ -95,15 +95,21 @@ test('the page shell', { skip, timeout: 600000 }, async (t) => {
     const before = (await state(page)).sources;
     const box = await page.locator('#timeline').boundingBox();
     await page.mouse.move(box.x + box.width * 0.4, box.y + box.height / 2);
+    const pressedAt = Date.now();
     await page.mouse.down();
     await sleep(120);
     await page.mouse.move(box.x + box.width * 0.4 + 0.6, box.y + box.height / 2); // a finger never holds still
     await page.mouse.up();
     await sleep(200);
     const s = await state(page);
+    // The audio clock runs in real time while a software renderer may take a second per frame:
+    // the position is the one clicked plus, at most, the time this took.
+    const waited = (Date.now() - pressedAt) / 1000;
+    const clicked = 0.4 * s.duration;
+    const slack = 0.05 * s.duration;
     assert.equal(s.sources - before, 1, 'one new audio source for one click');
     assert.equal(s.playing, true);
-    assert.ok(Math.abs(s.time / s.duration - 0.4) < 0.05, 'and it plays from there');
+    assert.ok(s.time > clicked - slack && s.time < clicked + slack + waited, `and it plays from there (at ${s.time.toFixed(2)} s, clicked at ${clicked.toFixed(2)} s, ${waited.toFixed(2)} s ago)`);
   });
 
   await t.test('a scrub that runs past the end and comes back resumes playback', async () => {
@@ -116,11 +122,15 @@ test('the page shell', { skip, timeout: 600000 }, async (t) => {
     assert.equal((await state(page)).playing, false, 'past the end: stopped, not restarted from 0');
     await page.mouse.move(box.x + box.width * 0.3, y, { steps: 4 });
     await sleep(150);
+    const releasedAt = Date.now();
     await page.mouse.up();
     await sleep(300);
     const s = await state(page);
+    const waited = (Date.now() - releasedAt) / 1000; // see the click test: slow frames, real-time audio
+    const released = 0.3 * s.duration;
+    const slack = 0.06 * s.duration;
     assert.equal(s.playing, true, 'released inside the track: plays again');
-    assert.ok(Math.abs(s.time / s.duration - 0.3) < 0.06, `from the release point (${(s.time / s.duration).toFixed(2)})`);
+    assert.ok(s.time > released - slack && s.time < released + slack + waited, `from the release point (at ${s.time.toFixed(2)} s, released at ${released.toFixed(2)} s, ${waited.toFixed(2)} s ago)`);
   });
 
   await t.test('keyboard: system shortcuts are left alone, a held key toggles once', async () => {
