@@ -52,6 +52,7 @@
     const st = {
       time: 0, waveHead: 0, flashHead: 0, kick: 0, snare: 0, hat: 0, hit: 0, bass: 0, level: 0, ring: 99,
       section: -2, palette: PALETTES[0], frame: 0, laserPhase: 0, tunnelPhase: 0, started: false,
+      musicTime: 0, lastKick: -99, lastSnare: -99,
     };
 
     function reset() {
@@ -162,9 +163,13 @@
       const beatLen = hasGrid ? 60 / music.bpm : 0.5;
 
       // ── Section change ──
+      // Seconds of music since the previous frame: a jump means that frames were missed (a hidden
+      // tab, a stall), not that a drop has just landed.
+      const step = music.time - st.musicTime;
+      st.musicTime = music.time;
       let dropHit = false;
       if (playing && music.sectionIndex !== st.section) {
-        dropHit = type === S.DROP && st.section !== -2;
+        dropHit = type === S.DROP && st.section !== -2 && step >= 0 && step <= 0.25;
         st.section = music.sectionIndex;
         st.palette = choosePalette(music, opts);
         setPalette(st.palette, type === S.DROP, dt);
@@ -178,9 +183,22 @@
       st.started = true;
 
       // ── Envelopes ──
-      const kick = playing && music.kick > 0.15 ? 0.6 + 0.4 * music.kick : 0;
-      const snare = playing && music.snare > 0.15 ? 0.6 + 0.4 * music.snare : 0;
+      let kick = playing && music.kick > 0.15 ? 0.6 + 0.4 * music.kick : 0;
+      let snare = playing && music.snare > 0.15 ? 0.6 + 0.4 * music.snare : 0;
       const hat = playing && music.hat > 0.15 ? 0.6 + 0.4 * music.hat : 0;
+      if (safe) {
+        // Safe modes: at most three pulses a second, whatever the drummer does. Kicks lead; a snare
+        // joins the kick it lands with, or fills a gap that the kicks leave.
+        if (kick > 0) {
+          if (st.time - st.lastKick < 0.34) kick = 0;
+          else st.lastKick = st.time;
+        }
+        if (snare > 0) {
+          const sinceKick = st.time - st.lastKick;
+          if (sinceKick > 0.06 && (sinceKick < 0.34 || st.time - st.lastSnare < 0.34)) snare = 0;
+          else st.lastSnare = st.time;
+        }
+      }
       st.kick = Math.max(st.kick * Math.exp(-dt * 7), kick);
       st.snare = Math.max(st.snare * Math.exp(-dt * 9), snare);
       st.hat = Math.max(st.hat * Math.exp(-dt * 14), hat);
@@ -245,7 +263,12 @@
       let dark = 1;
       if (playing && music.dropIn < beatLen * 0.5) dark = smoothstep(0, 0.08, music.dropIn - beatLen * 0.42);
       const L = st.level * master * dark;
-      const beatPulse = hasGrid ? 0.5 + 0.5 * Math.exp(-music.beatPhase * 4) : 0.6 + 0.4 * st.kick;
+      // The beams breathe on the beat. Safe modes: never more than three pulses a second, whatever
+      // the grid says (Tempo × 2, a tempo read double): then on every second or fourth beat only.
+      let every = 1;
+      if (safe && hasGrid) while (every < 8 && music.bpm / 60 / every > 3) every *= 2;
+      const sincePulse = every > 1 ? (((music.beat % every) + every) % every) + music.beatPhase : music.beatPhase;
+      const beatPulse = hasGrid ? 0.5 + 0.5 * Math.exp(-sincePulse * 4) : 0.6 + 0.4 * st.kick;
 
       LS.rig.blackout(rig);
       rig.haze = type === S.BREAK || type === 'idle' ? 0.7 : type === S.DROP ? 0.5 : 0.6;
@@ -286,7 +309,9 @@
         let amount = L * on * (type === S.BREAK || type === 'idle' ? 0.9 : beatPulse) * (type === S.DROP ? 1.25 : 1.1);
         if (type === S.BUILD && !safe && hasGrid) {
           // Flicker that doubles as the roll accelerates: quarters, eighths, sixteenths.
-          const div = music.build < 0.4 ? 1 : music.build < 0.75 ? 2 : 4;
+          let div = music.build < 0.4 ? 1 : music.build < 0.75 ? 2 : 4;
+          // Never more than 10 flashes a second, whatever the grid says (Tempo × 2, a tempo read double).
+          while (div > 0.5 && (music.bpm / 60) * div > 10) div *= 0.5;
           amount *= fract(music.beatPhase * div) < 0.5 ? 1 : 0.15;
         }
         const col = (f.row + (f.group === 'floor' ? 1 : 0)) % 2 === 0 ? colA : colB;
@@ -313,7 +338,7 @@
         }
         wave *= type === S.DROP ? 1.6 : type === S.GROOVE ? 0.9 : 0.45;
         const snareSide = (k & 1) === 0 ? st.snare : 0;
-        rig.portalGain[k] = Math.min(3.5, (glow + wave + snareSide * 0.5) * (0.35 + L) * 1.6) * dark;
+        rig.portalGain[k] = Math.min(3.5, (glow + wave + snareSide * 0.5) * ((0.35 * master) / 0.85 + L) * 1.6) * dark;
         const mixB = clamp01(snareSide + (type === S.BUILD ? music.build * 0.5 : 0));
         const hot = clamp01(wave * 0.5);
         const pr = lerp(lerp(colA[0], colB[0], mixB), 1, hot);
@@ -405,7 +430,7 @@
           putPixel(rig.wallPx, y * WC + x, lerp(colA[0], colB[0], mix) * v, lerp(colA[1], colB[1], mix) * v, lerp(colA[2], colB[2], mix) * v);
         }
       }
-      rig.wallGain = (0.5 + 1.1 * L) * dark;
+      rig.wallGain = ((0.5 * master) / 0.85 + 1.1 * L) * dark;
 
       // ── Camera ──
       if (opts.reducedMotion) {

@@ -243,7 +243,17 @@
   // ── Resolution: follow the window, and trade pixels for frame rate when the GPU struggles ──
 
   const MIN_SCALE = 0.4;
-  const size = { cssW: 0, cssH: 0, scale: 1, ceiling: 1, quality: 1, avg: 1 / 60, slow: 0, fast: 0, changedAt: 0 };
+  const PROBE_WAIT = 20; // seconds of fast frames at the ceiling before a larger picture is tried again
+  const PROBE_WINDOW = 20; // a cut this soon after such a try means that the try failed
+  const size = {
+    cssW: 0, cssH: 0, scale: 1, ceiling: 1, quality: 1, avg: 1 / 60, slow: 0, fast: 0, changedAt: 0,
+    // Frame times are not read before this time: shaders compile, a track has just been analysed.
+    settleUntil: 0,
+    // What a descent started from, to tell whether cutting pixels bought anything.
+    at: 0, cost: 1 / 60, fromCost: 0, fromScale: 1, fromCeiling: 1, fromQuality: 1, capped: false,
+    // Trying a larger picture again after a calm spell, less and less often while it keeps failing.
+    probeWait: PROBE_WAIT, probedAt: 0, probeScale: 1, probeCeiling: 1,
+  };
 
   const pixelRatio = () => Math.min(window.devicePixelRatio || 1, 2);
 
@@ -272,25 +282,73 @@
     size.quality = initialQuality();
     size.scale = 1;
     size.ceiling = 1;
+    forgetFrameTimes(2);
     if (renderer) renderer.setQuality(size.quality);
     applySize();
   }
 
+  /** Starts the measure of the GPU afresh, after `settle` seconds in which frame times are not read. */
+  function forgetFrameTimes(settle) {
+    size.slow = 0;
+    size.fast = 0;
+    size.avg = 1 / 60;
+    size.at = 0;
+    size.fromCost = 0;
+    size.capped = false;
+    size.probeWait = PROBE_WAIT;
+    size.probedAt = 0;
+    if (settle) size.settleUntil = performance.now() / 1000 + settle;
+  }
+
   function adaptResolution(dt, now) {
     if (TEST_MODE || document.hidden) return;
+    // The analysis shares this thread: its long frames say nothing about the GPU.
+    if (mode === 'loading') size.settleUntil = now + 1.5;
+    if (now < size.settleUntil) {
+      size.slow = 0;
+      size.fast = 0;
+      size.avg = 1 / 60;
+      size.at = 0;
+      return;
+    }
     size.avg += (dt - size.avg) * 0.06;
+    // Recent real frame time (dt is clamped at 0.1 s), to tell whether the cuts bought anything.
+    size.cost += ((size.at ? Math.min(1, now - size.at) : dt) - size.cost) * 0.2;
+    size.at = now;
     if (size.avg > 1 / 47) {
       size.slow += dt;
       size.fast = 0;
     } else if (size.avg < 1 / 56) {
       size.fast += dt;
       size.slow = 0;
+      // Frames run fast: the cuts worked, or whatever capped the rate is gone.
+      size.fromCost = 0;
+      size.capped = false;
     } else {
       size.slow = 0;
       size.fast = 0;
     }
     if (now - size.changedAt < 1.5) return;
     if (size.slow > 0.75) {
+      if (size.capped) return;
+      if (size.probedAt && now - size.probedAt < PROBE_WINDOW) {
+        // The larger picture that was just tried is too much for this GPU: back to what held,
+        // and wait twice as long before asking again.
+        size.scale = size.probeScale;
+        size.ceiling = size.probeCeiling;
+        size.probeWait = Math.min(600, size.probeWait * 2);
+        size.probedAt = 0;
+        size.changedAt = now;
+        size.slow = 0;
+        applySize();
+        return;
+      }
+      if (!size.fromCost) {
+        size.fromCost = size.cost;
+        size.fromScale = size.scale;
+        size.fromCeiling = size.ceiling;
+        size.fromQuality = size.quality;
+      }
       if (size.scale > MIN_SCALE + 0.001) {
         // Remember that this scale was too much, so we do not climb back to it and oscillate.
         size.ceiling = Math.min(size.ceiling, size.scale * 0.93);
@@ -298,6 +356,13 @@
       } else if (settings.quality === 'auto' && size.quality > 0) {
         size.quality -= 1;
         renderer.setQuality(size.quality);
+      } else if (size.cost > size.fromCost * 0.9) {
+        // Everything was cut and frames are no faster: the rate is limited elsewhere (battery
+        // saver, 30 Hz output). Give the picture back and stop until frames run fast again.
+        size.scale = size.fromScale;
+        size.ceiling = size.fromCeiling;
+        if (size.quality !== size.fromQuality) renderer.setQuality((size.quality = size.fromQuality));
+        size.capped = true;
       } else {
         return;
       }
@@ -309,6 +374,16 @@
       size.changedAt = now;
       size.fast = 0;
       applySize();
+    } else if (size.fast > size.probeWait && size.ceiling < 1) {
+      // A long calm spell at the ceiling: the cut may have come from a passing hitch (another
+      // program, a shader being compiled), not from the GPU. Allow one step more: the climb above
+      // takes it, and a cut that follows at once undoes it.
+      if (size.probedAt) size.probeWait = PROBE_WAIT; // the last try held
+      size.probeScale = size.scale;
+      size.probeCeiling = size.ceiling;
+      size.ceiling = Math.min(1, size.ceiling * 1.15);
+      size.probedAt = now;
+      size.fast = 0;
     }
   }
 
@@ -790,8 +865,9 @@
     try {
       // Always re-derive from the detected grid, so corrections do not pile up rounding errors.
       track.analysis = analyser().adjustGrid(track.base, g);
+      // No reset of the show: the sections are the same, and a reset would park every head on
+      // each "10 ms" click, which hides whether the correction helped.
       track.sampler = analyser().createSampler(track.analysis);
-      resetShow();
       updateTempoReadout();
       drawTimeline();
     } catch (e) {
@@ -1453,6 +1529,7 @@
 
     window.addEventListener('resize', () => {
       size.ceiling = 1;
+      forgetFrameTimes(0);
       applySize();
       drawTimeline();
       layoutPopovers();
@@ -1462,6 +1539,7 @@
       size.slow = 0;
       size.fast = 0;
       size.avg = 1 / 60;
+      size.at = 0;
       // The browser drops the wake lock of a hidden tab: take it back, in live mode too.
       if (!document.hidden && (transport.playing || mode === 'live')) holdScreen(true);
     });
